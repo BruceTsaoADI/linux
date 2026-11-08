@@ -12,6 +12,8 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/property.h>
+#include <linux/regulator/consumer.h>
+#include <linux/reset.h>
 #include <linux/spi/spi.h>
 #include <linux/gpio/consumer.h>
 
@@ -97,6 +99,9 @@ struct ad5758_chip_info {
 	u64 full_scale_micro;
 	bool has_dcdc;
 	bool uses_crc;
+	bool reset_use_reset_ctrl;
+	const char * const *supply_names;
+	unsigned int num_supplies;
 };
 
 struct ad5758_range {
@@ -486,6 +491,33 @@ static int ad5758_internal_buffers_en(struct ad5758_state *st, bool enable)
 
 static int ad5758_reset(struct ad5758_state *st)
 {
+	if (st->chip->reset_use_reset_ctrl) {
+		struct reset_control *reset;
+		int ret;
+
+		reset = devm_reset_control_get_optional_exclusive(&st->spi->dev,
+								  NULL);
+		if (IS_ERR(reset))
+			return PTR_ERR(reset);
+
+		if (!reset)
+			return ad5758_soft_reset(st);
+
+		ret = reset_control_assert(reset);
+		if (ret)
+			return ret;
+
+		fsleep(100);
+
+		ret = reset_control_deassert(reset);
+		if (ret)
+			return ret;
+
+		fsleep(100);
+
+		return 0;
+	}
+
 	if (st->gpio_reset) {
 		gpiod_set_value(st->gpio_reset, 0);
 		usleep_range(100, 1000);
@@ -493,10 +525,10 @@ static int ad5758_reset(struct ad5758_state *st)
 		usleep_range(100, 1000);
 
 		return 0;
-	} else {
-		/* Perform a software reset */
-		return ad5758_soft_reset(st);
 	}
+
+	/* Perform a software reset */
+	return ad5758_soft_reset(st);
 }
 
 static int ad5758_reg_access(struct iio_dev *indio_dev,
@@ -540,7 +572,8 @@ static int ad5758_read_raw(struct iio_dev *indio_dev,
 		if (ret < 0)
 			return ret;
 
-		*val = ret;
+		/* DAC data is left-justified in the 16-bit register field */
+		*val = ret >> (16 - st->chip->realbits);
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		min = st->out_range.min;
@@ -571,7 +604,9 @@ static int ad5758_write_raw(struct iio_dev *indio_dev,
 			return -EINVAL;
 
 		mutex_lock(&st->lock);
-		ret = ad5758_spi_reg_write(st, AD5758_DAC_INPUT, val);
+		/* DAC data is left-justified in the 16-bit register field */
+		ret = ad5758_spi_reg_write(st, AD5758_DAC_INPUT,
+					   val << (16 - st->chip->realbits));
 		mutex_unlock(&st->lock);
 		return ret;
 	default:
@@ -892,6 +927,15 @@ static int ad5758_probe(struct spi_device *spi)
 	else
 		indio_dev->channels = ad5758_current_ch;
 
+	if (st->chip->num_supplies) {
+		ret = devm_regulator_bulk_get_enable(&spi->dev,
+						     st->chip->num_supplies,
+						     st->chip->supply_names);
+		if (ret)
+			return dev_err_probe(&spi->dev, ret,
+					     "failed to enable supplies\n");
+	}
+
 	ret = ad5758_init(st);
 	if (ret < 0) {
 		dev_err(&spi->dev, "AD5758 init failed\n");
@@ -909,14 +953,33 @@ static const struct ad5758_chip_info ad5758_chip_info = {
 	.uses_crc = false,
 };
 
+static const char * const ad5413_supply_names[] = {
+	"avdd",
+	"dvdd",
+	"avss",
+};
+
+static const struct ad5758_chip_info ad5413_chip_info = {
+	.name = "ad5413",
+	.realbits = 14,
+	.full_scale_micro = 16383000000ULL,
+	.has_dcdc = false,
+	.uses_crc = true,
+	.reset_use_reset_ctrl = true,
+	.supply_names = ad5413_supply_names,
+	.num_supplies = ARRAY_SIZE(ad5413_supply_names),
+};
+
 static const struct spi_device_id ad5758_id[] = {
 	{ .name = "ad5758", .driver_data = (kernel_ulong_t)&ad5758_chip_info },
+	{ .name = "ad5413", .driver_data = (kernel_ulong_t)&ad5413_chip_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, ad5758_id);
 
 static const struct of_device_id ad5758_of_match[] = {
 	{ .compatible = "adi,ad5758", .data = &ad5758_chip_info },
+	{ .compatible = "adi,ad5413", .data = &ad5413_chip_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ad5758_of_match);
