@@ -4,9 +4,10 @@
  *
  * Copyright 2018 Analog Devices Inc.
  *
- * TODO: Currently CRC is not supported in this driver
+ * TODO: Currently CRC is not supported for the AD5758
  */
 #include <linux/bsearch.h>
+#include <linux/crc8.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
@@ -92,6 +93,9 @@
 #define AD5758_WR_FLAG_MSK(x)		(0x80 | ((x) & 0x1F))
 
 #define AD5758_FULL_SCALE_MICRO	65535000000ULL
+
+/* CRC-8 polynomial x^8 + x^2 + x + 1 */
+#define AD5758_CRC8_POLY	0x07
 
 struct ad5758_chip_info {
 	const char *name;
@@ -198,6 +202,16 @@ static const int ad5758_dc_dc_ilim[6] = {
 	150000, 200000, 250000, 300000, 350000, 400000
 };
 
+DECLARE_CRC8_TABLE(ad5758_crc8_table);
+
+/* The CRC covers the first three bytes of the 32-bit frame */
+static void ad5758_spi_frame_crc(struct ad5758_state *st, __be32 *frame)
+{
+	if (st->chip->uses_crc)
+		*frame |= cpu_to_be32(crc8(ad5758_crc8_table, (u8 *)frame, 3,
+					   0));
+}
+
 static int ad5758_spi_reg_read(struct ad5758_state *st, unsigned int addr)
 {
 	struct spi_transfer t[] = {
@@ -217,11 +231,17 @@ static int ad5758_spi_reg_read(struct ad5758_state *st, unsigned int addr)
 		(AD5758_WR_FLAG_MSK(AD5758_TWO_STAGE_READBACK_SELECT) << 24) |
 		(addr << 8));
 	st->d32[1] = cpu_to_be32(AD5758_WR_FLAG_MSK(AD5758_NOP) << 24);
+	ad5758_spi_frame_crc(st, &st->d32[0]);
+	ad5758_spi_frame_crc(st, &st->d32[1]);
 
 	ret = spi_sync_transfer(st->spi, t, ARRAY_SIZE(t));
 	if (ret < 0)
 		return ret;
 
+	/*
+	 * The readback CRC covers the live FAULT pin status bit, which can
+	 * toggle between capture and clock-out, so it is not validated here.
+	 */
 	return (be32_to_cpu(st->d32[2]) >> 8) & 0xFFFF;
 }
 
@@ -231,6 +251,7 @@ static int ad5758_spi_reg_write(struct ad5758_state *st,
 {
 	st->d32[0] = cpu_to_be32((AD5758_WR_FLAG_MSK(addr) << 24) |
 				 ((val & 0xFFFF) << 8));
+	ad5758_spi_frame_crc(st, &st->d32[0]);
 
 	return spi_write(st->spi, &st->d32[0], sizeof(st->d32[0]));
 }
@@ -935,6 +956,9 @@ static int ad5758_probe(struct spi_device *spi)
 			return dev_err_probe(&spi->dev, ret,
 					     "failed to enable supplies\n");
 	}
+
+	if (st->chip->uses_crc)
+		crc8_populate_msb(ad5758_crc8_table, AD5758_CRC8_POLY);
 
 	ret = ad5758_init(st);
 	if (ret < 0) {
