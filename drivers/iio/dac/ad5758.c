@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * AD5758 Digital to analog converters driver
+ * AD5758 and AD5413 Digital to analog converters driver
  *
  * Copyright 2018 Analog Devices Inc.
  *
@@ -16,6 +16,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/spi/spi.h>
+#include <linux/unaligned.h>
 #include <linux/gpio/consumer.h>
 
 #include <linux/iio/iio.h>
@@ -95,6 +96,7 @@
 #define AD5758_WR_FLAG_MSK(x)		(0x80 | ((x) & 0x1F))
 
 #define AD5758_FULL_SCALE_MICRO	65535000000ULL
+#define AD5413_FULL_SCALE_MICRO	16383000000ULL
 
 /* CRC-8 polynomial x^8 + x^2 + x + 1 */
 #define AD5758_CRC8_POLY	0x07
@@ -105,6 +107,22 @@ struct ad5758_range {
 	int max;
 };
 
+/**
+ * struct ad5758_chip_info - chip specific information
+ * @name:		device name
+ * @realbits:		DAC resolution in bits
+ * @full_scale_micro:	full scale DAC code multiplied by 1000000, used for the
+ *			slew rate calculation
+ * @has_dcdc:		the device has a dc-to-dc converter
+ * @uses_crc:		the SPI frames carry a CRC
+ * @reset_use_reset_ctrl: the reset line is handled by a reset controller
+ * @supply_names:	names of the supplies to enable
+ * @num_supplies:	number of entries in @supply_names
+ * @voltage_range:	fixed voltage output range, for devices without a
+ *			dc-to-dc converter
+ * @current_range:	fixed current output range, for devices without a
+ *			dc-to-dc converter
+ */
 struct ad5758_chip_info {
 	const char *name;
 	u8 realbits;
@@ -114,7 +132,6 @@ struct ad5758_chip_info {
 	bool reset_use_reset_ctrl;
 	const char * const *supply_names;
 	unsigned int num_supplies;
-	/* Fixed output ranges of the variants without a dc-to-dc converter */
 	struct ad5758_range voltage_range;
 	struct ad5758_range current_range;
 };
@@ -131,7 +148,7 @@ struct ad5758_chip_info {
  * @slew_time:	variable which stores the target slew time
  * @pwr_down:	variable which contains whether a channel is powered down or not
  * @ch_func:	variable which stores the output function of the channel
- * @d32:	spi transfer buffers
+ * @d8:	spi transfer buffers
  */
 struct ad5758_state {
 	struct spi_device *spi;
@@ -144,7 +161,7 @@ struct ad5758_state {
 	unsigned int slew_time;
 	bool pwr_down;
 	unsigned int ch_func;
-	__be32 d32[3] __aligned(IIO_DMA_MINALIGN);
+	u8 d8[3][4] __aligned(IIO_DMA_MINALIGN);
 };
 
 /*
@@ -212,34 +229,32 @@ static const int ad5758_dc_dc_ilim[6] = {
 DECLARE_CRC8_TABLE(ad5758_crc8_table);
 
 /* The CRC covers the first three bytes of the 32-bit frame */
-static void ad5758_spi_frame_crc(struct ad5758_state *st, __be32 *frame)
+static void ad5758_spi_fill_frame(struct ad5758_state *st, u8 *frame,
+				  unsigned int addr, unsigned int val)
 {
-	if (st->chip->uses_crc)
-		*frame |= cpu_to_be32(crc8(ad5758_crc8_table, (u8 *)frame, 3,
-					   0));
+	frame[0] = AD5758_WR_FLAG_MSK(addr);
+	put_unaligned_be16(val, &frame[1]);
+	frame[3] = st->chip->uses_crc ? crc8(ad5758_crc8_table, frame, 3, 0) : 0;
 }
 
 static int ad5758_spi_reg_read(struct ad5758_state *st, unsigned int addr)
 {
 	struct spi_transfer t[] = {
 		{
-			.tx_buf = &st->d32[0],
-			.len = 4,
+			.tx_buf = st->d8[0],
+			.len = sizeof(st->d8[0]),
 			.cs_change = 1,
 		}, {
-			.tx_buf = &st->d32[1],
-			.rx_buf = &st->d32[2],
-			.len = 4,
+			.tx_buf = st->d8[1],
+			.rx_buf = st->d8[2],
+			.len = sizeof(st->d8[1]),
 		},
 	};
 	int ret;
 
-	st->d32[0] = cpu_to_be32(
-		(AD5758_WR_FLAG_MSK(AD5758_TWO_STAGE_READBACK_SELECT) << 24) |
-		(addr << 8));
-	st->d32[1] = cpu_to_be32(AD5758_WR_FLAG_MSK(AD5758_NOP) << 24);
-	ad5758_spi_frame_crc(st, &st->d32[0]);
-	ad5758_spi_frame_crc(st, &st->d32[1]);
+	ad5758_spi_fill_frame(st, st->d8[0], AD5758_TWO_STAGE_READBACK_SELECT,
+			      addr);
+	ad5758_spi_fill_frame(st, st->d8[1], AD5758_NOP, 0);
 
 	ret = spi_sync_transfer(st->spi, t, ARRAY_SIZE(t));
 	if (ret < 0)
@@ -249,18 +264,16 @@ static int ad5758_spi_reg_read(struct ad5758_state *st, unsigned int addr)
 	 * The readback CRC covers the live FAULT pin status bit, which can
 	 * toggle between capture and clock-out, so it is not validated here.
 	 */
-	return (be32_to_cpu(st->d32[2]) >> 8) & 0xFFFF;
+	return get_unaligned_be16(&st->d8[2][1]);
 }
 
 static int ad5758_spi_reg_write(struct ad5758_state *st,
 				unsigned int addr,
 				unsigned int val)
 {
-	st->d32[0] = cpu_to_be32((AD5758_WR_FLAG_MSK(addr) << 24) |
-				 ((val & 0xFFFF) << 8));
-	ad5758_spi_frame_crc(st, &st->d32[0]);
+	ad5758_spi_fill_frame(st, st->d8[0], addr, val);
 
-	return spi_write(st->spi, &st->d32[0], sizeof(st->d32[0]));
+	return spi_write(st->spi, st->d8[0], sizeof(st->d8[0]));
 }
 
 static int ad5758_spi_write_mask(struct ad5758_state *st,
@@ -526,7 +539,8 @@ static int ad5758_reset(struct ad5758_state *st)
 		reset = devm_reset_control_get_optional_exclusive(&st->spi->dev,
 								  NULL);
 		if (IS_ERR(reset))
-			return PTR_ERR(reset);
+			return dev_err_probe(&st->spi->dev, PTR_ERR(reset),
+					     "Failed to get reset control\n");
 
 		if (!reset)
 			return ad5758_soft_reset(st);
@@ -535,12 +549,14 @@ static int ad5758_reset(struct ad5758_state *st)
 		if (ret)
 			return ret;
 
+		/* Minimum RESET pulse width low is 5 us (t15 in the datasheet) */
 		fsleep(100);
 
 		ret = reset_control_deassert(reset);
 		if (ret)
 			return ret;
 
+		/* No SPI access within 100 us of a reset (t17 in the datasheet) */
 		fsleep(100);
 
 		return 0;
@@ -585,6 +601,12 @@ static int ad5758_reg_access(struct iio_dev *indio_dev,
 	return ret;
 }
 
+/* DAC data is left-justified in the 16-bit register field */
+static unsigned int ad5758_data_shift(const struct ad5758_state *st)
+{
+	return 16 - st->chip->realbits;
+}
+
 static int ad5758_read_raw(struct iio_dev *indio_dev,
 			   struct iio_chan_spec const *chan,
 			   int *val, int *val2, long info)
@@ -600,8 +622,7 @@ static int ad5758_read_raw(struct iio_dev *indio_dev,
 		if (ret < 0)
 			return ret;
 
-		/* DAC data is left-justified in the 16-bit register field */
-		*val = ret >> (16 - st->chip->realbits);
+		*val = ret >> ad5758_data_shift(st);
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		min = st->out_range.min;
@@ -628,13 +649,12 @@ static int ad5758_write_raw(struct iio_dev *indio_dev,
 
 	switch (info) {
 	case IIO_CHAN_INFO_RAW:
-		if (val < 0 || val > (1 << st->chip->realbits) - 1)
+		if (val < 0 || val >= BIT(st->chip->realbits))
 			return -EINVAL;
 
 		mutex_lock(&st->lock);
-		/* DAC data is left-justified in the 16-bit register field */
 		ret = ad5758_spi_reg_write(st, AD5758_DAC_INPUT,
-					   val << (16 - st->chip->realbits));
+					   val << ad5758_data_shift(st));
 		mutex_unlock(&st->lock);
 		return ret;
 	default:
@@ -743,9 +763,9 @@ static int ad5758_crc_disable(struct ad5758_state *st)
 	unsigned int mask;
 
 	mask = (AD5758_WR_FLAG_MSK(AD5758_DIGITAL_DIAG_CONFIG) << 24) | 0x5C3A;
-	st->d32[0] = cpu_to_be32(mask);
+	put_unaligned_be32(mask, st->d8[0]);
 
-	return spi_write(st->spi, &st->d32[0], 4);
+	return spi_write(st->spi, st->d8[0], sizeof(st->d8[0]));
 }
 
 static int ad5758_find_out_range(struct ad5758_state *st,
@@ -899,7 +919,7 @@ static int ad5758_init(struct ad5758_state *st)
 	/* Disable CRC checks */
 	if (!st->chip->uses_crc) {
 		ret = ad5758_crc_disable(st);
-		if (ret < 0)
+		if (ret)
 			return ret;
 	}
 
@@ -911,7 +931,7 @@ static int ad5758_init(struct ad5758_state *st)
 	/* Disable CRC checks */
 	if (!st->chip->uses_crc) {
 		ret = ad5758_crc_disable(st);
-		if (ret < 0)
+		if (ret)
 			return ret;
 	}
 
@@ -932,12 +952,12 @@ static int ad5758_init(struct ad5758_state *st)
 	if (st->chip->has_dcdc) {
 		/* Set the dc-to-dc current limit */
 		ret = ad5758_set_dc_dc_ilim(st, st->dc_dc_ilim);
-		if (ret < 0)
+		if (ret)
 			return ret;
 
 		/* Configure the dc-to-dc controller mode */
 		ret = ad5758_set_dc_dc_conv_mode(st, st->dc_dc_mode);
-		if (ret < 0)
+		if (ret)
 			return ret;
 	}
 
@@ -1027,7 +1047,6 @@ static const struct ad5758_chip_info ad5758_chip_info = {
 	.realbits = 16,
 	.full_scale_micro = AD5758_FULL_SCALE_MICRO,
 	.has_dcdc = true,
-	.uses_crc = false,
 };
 
 static const char * const ad5413_supply_names[] = {
@@ -1039,8 +1058,7 @@ static const char * const ad5413_supply_names[] = {
 static const struct ad5758_chip_info ad5413_chip_info = {
 	.name = "ad5413",
 	.realbits = 14,
-	.full_scale_micro = 16383000000ULL,
-	.has_dcdc = false,
+	.full_scale_micro = AD5413_FULL_SCALE_MICRO,
 	.uses_crc = true,
 	.reset_use_reset_ctrl = true,
 	.supply_names = ad5413_supply_names,
@@ -1083,5 +1101,5 @@ static struct spi_driver ad5758_driver = {
 module_spi_driver(ad5758_driver);
 
 MODULE_AUTHOR("Stefan Popa <stefan.popa@analog.com>");
-MODULE_DESCRIPTION("Analog Devices AD5758 DAC");
+MODULE_DESCRIPTION("Analog Devices AD5758 and AD5413 DAC");
 MODULE_LICENSE("GPL v2");
