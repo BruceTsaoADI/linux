@@ -21,6 +21,8 @@
 #include <linux/iio/iio.h>
 #include <linux/iio/sysfs.h>
 
+#include <dt-bindings/iio/addac/adi,ad74413r.h>
+
 /* AD5758 registers definition */
 #define AD5758_NOP				0x00
 #define AD5758_DAC_INPUT			0x01
@@ -97,6 +99,12 @@
 /* CRC-8 polynomial x^8 + x^2 + x + 1 */
 #define AD5758_CRC8_POLY	0x07
 
+struct ad5758_range {
+	int reg;
+	int min;
+	int max;
+};
+
 struct ad5758_chip_info {
 	const char *name;
 	u8 realbits;
@@ -106,12 +114,9 @@ struct ad5758_chip_info {
 	bool reset_use_reset_ctrl;
 	const char * const *supply_names;
 	unsigned int num_supplies;
-};
-
-struct ad5758_range {
-	int reg;
-	int min;
-	int max;
+	/* Fixed output ranges of the variants without a dc-to-dc converter */
+	struct ad5758_range voltage_range;
+	struct ad5758_range current_range;
 };
 
 /**
@@ -125,6 +130,7 @@ struct ad5758_range {
  * @dc_dc_ilim:	variable which stores the dc-to-dc converter current limit
  * @slew_time:	variable which stores the target slew time
  * @pwr_down:	variable which contains whether a channel is powered down or not
+ * @ch_func:	variable which stores the output function of the channel
  * @d32:	spi transfer buffers
  */
 struct ad5758_state {
@@ -137,6 +143,7 @@ struct ad5758_state {
 	unsigned int dc_dc_ilim;
 	unsigned int slew_time;
 	bool pwr_down;
+	unsigned int ch_func;
 	__be32 d32[3] __aligned(IIO_DMA_MINALIGN);
 };
 
@@ -761,11 +768,63 @@ static int ad5758_find_out_range(struct ad5758_state *st,
 	return -EINVAL;
 }
 
+static void ad5758_parse_slew_time(struct ad5758_state *st)
+{
+	unsigned int tmp;
+	int ret;
+
+	ret = device_property_read_u32(&st->spi->dev, "adi,slew-time-us", &tmp);
+	if (ret) {
+		dev_dbg(&st->spi->dev, "Missing \"slew-time-us\" property\n");
+		st->slew_time = 0;
+	} else {
+		st->slew_time = tmp;
+	}
+}
+
+static int ad5758_parse_ch_func(struct ad5758_state *st)
+{
+	int ret;
+
+	ret = device_property_read_u32(&st->spi->dev, "adi,ch-func",
+				       &st->ch_func);
+	if (ret)
+		return dev_err_probe(&st->spi->dev, ret,
+				     "Missing \"ch-func\" property\n");
+
+	switch (st->ch_func) {
+	case CH_FUNC_VOLTAGE_OUTPUT:
+		st->out_range = st->chip->voltage_range;
+		return 0;
+	case CH_FUNC_CURRENT_OUTPUT:
+		st->out_range = st->chip->current_range;
+		return 0;
+	default:
+		return dev_err_probe(&st->spi->dev, -EINVAL,
+				     "Invalid \"ch-func\" value %u\n",
+				     st->ch_func);
+	}
+}
+
+static bool ad5758_is_voltage_out(const struct ad5758_state *st)
+{
+	if (st->chip->has_dcdc)
+		return st->dc_dc_mode == AD5758_DCDC_MODE_DPC_VOLTAGE;
+
+	return st->ch_func == CH_FUNC_VOLTAGE_OUTPUT;
+}
+
 static int ad5758_parse_dt(struct ad5758_state *st)
 {
 	unsigned int tmp, tmparray[2], size;
 	const struct ad5758_range *range;
 	int *index, ret;
+
+	ad5758_parse_slew_time(st);
+
+	/* Without a dc-to-dc converter the output is selected by adi,ch-func */
+	if (!st->chip->has_dcdc)
+		return ad5758_parse_ch_func(st);
 
 	st->dc_dc_ilim = 0;
 	ret = device_property_read_u32(&st->spi->dev,
@@ -823,14 +882,6 @@ static int ad5758_parse_dt(struct ad5758_state *st)
 		return ret;
 	}
 
-	ret = device_property_read_u32(&st->spi->dev, "adi,slew-time-us", &tmp);
-	if (ret) {
-		dev_dbg(&st->spi->dev, "Missing \"slew-time-us\" property\n");
-		st->slew_time = 0;
-	} else {
-		st->slew_time = tmp;
-	}
-
 	return 0;
 }
 
@@ -838,10 +889,12 @@ static int ad5758_init(struct ad5758_state *st)
 {
 	int regval, ret;
 
-	st->gpio_reset = devm_gpiod_get_optional(&st->spi->dev, "reset",
-						 GPIOD_OUT_HIGH);
-	if (IS_ERR(st->gpio_reset))
-		return PTR_ERR(st->gpio_reset);
+	if (!st->chip->reset_use_reset_ctrl) {
+		st->gpio_reset = devm_gpiod_get_optional(&st->spi->dev, "reset",
+							 GPIOD_OUT_HIGH);
+		if (IS_ERR(st->gpio_reset))
+			return PTR_ERR(st->gpio_reset);
+	}
 
 	/* Disable CRC checks */
 	if (!st->chip->uses_crc) {
@@ -943,7 +996,7 @@ static int ad5758_probe(struct spi_device *spi)
 	if (ret < 0)
 		return ret;
 
-	if (st->dc_dc_mode == AD5758_DCDC_MODE_DPC_VOLTAGE)
+	if (ad5758_is_voltage_out(st))
 		indio_dev->channels = ad5758_voltage_ch;
 	else
 		indio_dev->channels = ad5758_current_ch;
@@ -954,7 +1007,7 @@ static int ad5758_probe(struct spi_device *spi)
 						     st->chip->supply_names);
 		if (ret)
 			return dev_err_probe(&spi->dev, ret,
-					     "failed to enable supplies\n");
+					     "Failed to enable supplies\n");
 	}
 
 	if (st->chip->uses_crc)
@@ -992,6 +1045,16 @@ static const struct ad5758_chip_info ad5413_chip_info = {
 	.reset_use_reset_ctrl = true,
 	.supply_names = ad5413_supply_names,
 	.num_supplies = ARRAY_SIZE(ad5413_supply_names),
+	.voltage_range = {
+		.reg = AD5758_RANGE_PLUSMINUS_10V,
+		.min = -10500000,
+		.max = 10500000,
+	},
+	.current_range = {
+		.reg = AD5758_RANGE_0mA_24mA,
+		.min = 0,
+		.max = 24000,
+	},
 };
 
 static const struct spi_device_id ad5758_id[] = {
